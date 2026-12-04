@@ -191,4 +191,8 @@ struct delegation {
 #define AT_EXECVE_CHECK		0x10000	/* Only perform a check if execution
 					   would be allowed. */
 
+/* Flags for recursive_rm(2). */
+#define RECURSIVE_RM_FOLLOW_MOUNTS	0x0001	/* Empty nested mounts too */
+#define RECURSIVE_RM_CONTINUE		0x0002	/* Go on after errors */
+
 #endif /* _UAPI_LINUX_FCNTL_H */

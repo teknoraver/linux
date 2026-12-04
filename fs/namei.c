@@ -5759,6 +5759,410 @@ SYSCALL_DEFINE1(unlink, const char __user *, pathname)
 	return filename_unlinkat(AT_FDCWD, name);
 }
 
+/*
+ * Recursive removal of a directory tree.
+ *
+ * The tree is walked depth first with an explicit stack of frames, one per
+ * directory to empty, so the depth of the tree does not consume kernel stack.
+ * Each directory is read sequentially, in batches, and never rewound: the
+ * readdir actor only records the names, because iterate_dir() holds the
+ * directory lock shared while removing an entry needs it held exclusively.
+ * Files are removed right away; every subdirectory gets a frame pushed on the
+ * stack, and its parent is read again only after all of them are done.  The
+ * entries are removed with the same helpers, permission checks and LSM hooks
+ * used by unlinkat() and rmdir().
+ *
+ * Write access to a mount is taken around each removal and never held across
+ * the walk: with RECURSIVE_RM_FOLLOW_MOUNTS it would otherwise nest the freeze
+ * protection of different superblocks.
+ */
+#define RMTREE_BATCH_SIZE	PAGE_SIZE
+
+struct rmtree_entry {
+	unsigned int	len;
+	char		name[];
+};
+
+struct rmtree_frame {
+	struct list_head	list;
+	struct rmtree_frame	*parent;
+	struct path		path;	/* directory to empty */
+	struct dentry		*victim; /* what to rmdir in the parent */
+	struct file		*file;	/* opened when first read */
+};
+
+struct rmtree {
+	struct dir_context	ctx;
+	unsigned int		flags;
+	int			error;	/* first error seen */
+	struct list_head	stack;
+	char			*buf;
+	size_t			used;
+};
+
+static inline size_t rmtree_entry_size(unsigned int len)
+{
+	return ALIGN(sizeof(struct rmtree_entry) + len, sizeof(unsigned int));
+}
+
+static bool rmtree_fill(struct dir_context *ctx, const char *name, int namlen,
+			loff_t offset, u64 ino, unsigned int d_type)
+{
+	struct rmtree *rt = container_of(ctx, struct rmtree, ctx);
+	size_t size = rmtree_entry_size(namlen);
+	struct rmtree_entry *e;
+
+	if (name_is_dot_dotdot(name, namlen))
+		return true;
+	if (rt->used + size > RMTREE_BATCH_SIZE)
+		return false;
+
+	e = (struct rmtree_entry *)(rt->buf + rt->used);
+	e->len = namlen;
+	memcpy(e->name, name, namlen);
+	rt->used += size;
+	return true;
+}
+
+/*
+ * Record @err.  Returns true if the walk must stop: always for a fatal
+ * signal, otherwise unless RECURSIVE_RM_CONTINUE was given.
+ */
+static bool rmtree_fail(struct rmtree *rt, int err)
+{
+	if (!rt->error)
+		rt->error = err;
+	return !(rt->flags & RECURSIVE_RM_CONTINUE) || err == -EINTR;
+}
+
+/*
+ * Remove @name from @dir unless it is a directory: in that case return a
+ * reference to it in @subdir, for the caller to descend into.
+ */
+static int rmtree_unlink(const struct path *dir, struct qstr *name,
+			 struct dentry **subdir)
+{
+	const struct mnt_idmap *idmap = mnt_idmap(dir->mnt);
+	struct delegated_inode delegated_inode = { };
+	struct dentry *child;
+	struct inode *inode;
+	int error;
+
+retry:
+	error = mnt_want_write(dir->mnt);
+	if (error)
+		return error;
+
+	child = start_removing(idmap, dir->dentry, name);
+	if (IS_ERR(child)) {
+		mnt_drop_write(dir->mnt);
+		return PTR_ERR(child);
+	}
+
+	if (d_is_dir(child)) {
+		*subdir = dget(child);
+		end_removing(child);
+		mnt_drop_write(dir->mnt);
+		return 0;
+	}
+
+	inode = d_inode(child);
+	ihold(inode);
+	error = security_path_unlink(dir, child);
+	if (!error)
+		error = vfs_unlink(idmap, d_inode(dir->dentry), child,
+				   &delegated_inode);
+	end_removing(child);
+	iput(inode);	/* truncate the inode outside of the directory lock */
+	mnt_drop_write(dir->mnt);
+
+	if (is_delegated(&delegated_inode)) {
+		error = break_deleg_wait(&delegated_inode);
+		if (!error)
+			goto retry;
+	}
+	return error;
+}
+
+/* Remove the directory @victim from @dir. */
+static int rmtree_rmdir(const struct path *dir, struct dentry *victim)
+{
+	const struct mnt_idmap *idmap = mnt_idmap(dir->mnt);
+	struct delegated_inode delegated_inode = { };
+	struct dentry *child;
+	int error;
+
+retry:
+	error = mnt_want_write(dir->mnt);
+	if (error)
+		return error;
+
+	child = start_removing_dentry(dir->dentry, victim);
+	if (IS_ERR(child)) {
+		mnt_drop_write(dir->mnt);
+		return PTR_ERR(child);
+	}
+
+	error = security_path_rmdir(dir, child);
+	if (!error)
+		error = vfs_rmdir(idmap, d_inode(dir->dentry), child,
+				  &delegated_inode);
+	end_removing(child);
+	mnt_drop_write(dir->mnt);
+
+	if (is_delegated(&delegated_inode)) {
+		error = break_deleg_wait(&delegated_inode);
+		if (!error)
+			goto retry;
+	}
+	return error;
+}
+
+/*
+ * Queue the directory @victim, found in a directory of @mnt, to be emptied.
+ * If @follow, empty whatever is mounted on it instead.
+ */
+static int rmtree_push(struct rmtree *rt, struct rmtree_frame *parent,
+		       struct vfsmount *mnt, struct dentry *victim, bool follow)
+{
+	struct rmtree_frame *f;
+	int error;
+
+	f = kzalloc_obj(*f, GFP_KERNEL_ACCOUNT);
+	if (!f)
+		return -ENOMEM;
+
+	f->path.mnt = mntget(mnt);
+	f->path.dentry = dget(victim);
+	if (follow) {
+		error = follow_down(&f->path, 0);
+		if (error) {
+			path_put(&f->path);
+			kfree(f);
+			return error;
+		}
+	}
+
+	f->parent = parent;
+	f->victim = dget(victim);
+	list_add_tail(&f->list, &rt->stack);
+	return 0;
+}
+
+static void rmtree_free_frame(struct rmtree_frame *f)
+{
+	list_del(&f->list);
+	if (f->file)
+		fput(f->file);
+	path_put(&f->path);
+	dput(f->victim);
+	kfree(f);
+}
+
+static int rmtree_open(struct rmtree_frame *f)
+{
+	struct file *file;
+	int error;
+
+	if (!d_can_lookup(f->path.dentry))
+		return -ENOTDIR;
+
+	error = inode_permission(mnt_idmap(f->path.mnt),
+				 d_inode(f->path.dentry), MAY_READ | MAY_EXEC);
+	if (error)
+		return error;
+
+	file = dentry_open(&f->path, O_RDONLY | O_DIRECTORY, current_cred());
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+
+	f->file = file;
+	return 0;
+}
+
+/*
+ * Done with the directory on top of the stack: pop it and remove it from its
+ * parent.  The bottom frame is the target, which the caller removes.
+ */
+static int rmtree_pop(struct rmtree *rt, struct rmtree_frame *f)
+{
+	struct rmtree_frame *parent = f->parent;
+	struct dentry *victim = dget(f->victim);
+	int error = 0;
+
+	rmtree_free_frame(f);
+	if (parent) {
+		error = rmtree_rmdir(&parent->path, victim);
+		/* vanished or moved away under us: not ours anymore */
+		if (error == -ENOENT || error == -EINVAL)
+			error = 0;
+	}
+	dput(victim);
+	return error;
+}
+
+/*
+ * Process the entries of the last batch read from @f.  Returns non-zero if
+ * the walk must stop.
+ */
+static int rmtree_batch(struct rmtree *rt, struct rmtree_frame *f)
+{
+	bool follow = rt->flags & RECURSIVE_RM_FOLLOW_MOUNTS;
+	size_t off = 0;
+	int error;
+
+	while (off < rt->used) {
+		struct rmtree_entry *e = (struct rmtree_entry *)(rt->buf + off);
+		struct qstr name = QSTR_LEN(e->name, e->len);
+		struct dentry *subdir = NULL;
+
+		off += rmtree_entry_size(e->len);
+
+		if (fatal_signal_pending(current)) {
+			rmtree_fail(rt, -EINTR);
+			return -EINTR;
+		}
+		cond_resched();
+
+		error = rmtree_unlink(&f->path, &name, &subdir);
+		if (!error && subdir) {
+			error = rmtree_push(rt, f, f->path.mnt, subdir, follow);
+			dput(subdir);
+		}
+		if (error == -ENOENT)	/* already gone */
+			continue;
+		if (error && rmtree_fail(rt, error))
+			return error;
+	}
+	return 0;
+}
+
+static void rmtree_walk(struct rmtree *rt)
+{
+	while (!list_empty(&rt->stack)) {
+		struct rmtree_frame *f;
+		int error;
+
+		if (fatal_signal_pending(current)) {
+			rmtree_fail(rt, -EINTR);
+			return;
+		}
+		cond_resched();
+
+		f = list_last_entry(&rt->stack, struct rmtree_frame, list);
+		rt->used = 0;
+		error = f->file ? 0 : rmtree_open(f);
+		if (!error)
+			error = iterate_dir(f->file, &rt->ctx);
+		if (error && rmtree_fail(rt, error))
+			return;
+
+		if (error || !rt->used) {
+			/* done with this directory, successfully or not */
+			error = rmtree_pop(rt, f);
+			if (error && rmtree_fail(rt, error))
+				return;
+			continue;
+		}
+
+		if (rmtree_batch(rt, f))
+			return;
+	}
+}
+
+int filename_recursive_rm(int dfd, struct filename *name, unsigned int flags)
+{
+	struct rmtree rt = {
+		.ctx.actor	= rmtree_fill,
+		.flags		= flags,
+		.stack		= LIST_HEAD_INIT(rt.stack),
+	};
+	unsigned int lookup_flags = 0;
+	struct dentry *dentry;
+	enum last_type type;
+	struct path path;
+	struct qstr last;
+	int error;
+
+	rt.buf = kmalloc(RMTREE_BATCH_SIZE, GFP_KERNEL);
+	if (!rt.buf)
+		return -ENOMEM;
+retry:
+	rt.error = 0;
+	error = filename_parentat(dfd, name, lookup_flags, &path, &last, &type);
+	if (error)
+		goto out_free;
+
+	switch (type) {
+	case LAST_NORM:
+		break;
+	case LAST_DOTDOT:
+		error = -ENOTEMPTY;
+		goto exit_path;
+	case LAST_DOT:
+		error = -EINVAL;
+		goto exit_path;
+	case LAST_ROOT:
+		error = -EBUSY;
+		goto exit_path;
+	}
+
+	dentry = lookup_one_unlocked(mnt_idmap(path.mnt), &last, path.dentry);
+	error = PTR_ERR(dentry);
+	if (IS_ERR(dentry))
+		goto exit_path;
+
+	error = -ENOENT;
+	if (d_is_negative(dentry))
+		goto exit_dput;
+	error = -ENOTDIR;
+	if (!d_is_dir(dentry))
+		goto exit_dput;
+
+	/* Always start from what is visible at @name. */
+	error = rmtree_push(&rt, NULL, path.mnt, dentry, true);
+	if (!error) {
+		rmtree_walk(&rt);
+		while (!list_empty(&rt.stack))
+			rmtree_free_frame(list_last_entry(&rt.stack,
+							  struct rmtree_frame,
+							  list));
+	} else {
+		rmtree_fail(&rt, error);
+	}
+
+	error = rt.error;
+	if (!error || ((flags & RECURSIVE_RM_CONTINUE) && error != -EINTR)) {
+		int err = rmtree_rmdir(&path, dentry);
+
+		if (err == -EINVAL)	/* moved away */
+			err = -ENOENT;
+		if (!error)
+			error = err;
+	}
+exit_dput:
+	dput(dentry);
+exit_path:
+	path_put(&path);
+	if (retry_estale(error, lookup_flags)) {
+		lookup_flags |= LOOKUP_REVAL;
+		goto retry;
+	}
+out_free:
+	kfree(rt.buf);
+	return error;
+}
+
+SYSCALL_DEFINE3(recursive_rm, int, dfd, const char __user *, pathname,
+		unsigned int, flags)
+{
+	if (flags & ~(RECURSIVE_RM_FOLLOW_MOUNTS | RECURSIVE_RM_CONTINUE))
+		return -EINVAL;
+
+	CLASS(filename, name)(pathname);
+	return filename_recursive_rm(dfd, name, flags);
+}
+
 /**
  * vfs_symlink - create symlink
  * @idmap:	idmap of the mount the inode was found from
