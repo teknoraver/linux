@@ -42,6 +42,7 @@ TARGETS += filesystems/fat
 TARGETS += filesystems/file_stressor
 TARGETS += filesystems/freeze
 TARGETS += filesystems/openat2
+TARGETS += filesystems/recursive_rm
 TARGETS += filesystems/open_tree_ns
 TARGETS += filesystems/overlayfs
 TARGETS += filesystems/statmount
