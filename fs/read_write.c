@@ -822,14 +822,16 @@ static ssize_t do_loop_readv_writev(struct file *filp, struct iov_iter *iter,
 		return -EOPNOTSUPP;
 
 	while (iov_iter_count(iter)) {
+		/* the iter may have been truncated after it was imported */
+		size_t len = min(iter_iov_len(iter), iov_iter_count(iter));
 		ssize_t nr;
 
 		if (type == READ) {
 			nr = filp->f_op->read(filp, iter_iov_addr(iter),
-						iter_iov_len(iter), ppos);
+						len, ppos);
 		} else {
 			nr = filp->f_op->write(filp, iter_iov_addr(iter),
-						iter_iov_len(iter), ppos);
+						len, ppos);
 		}
 
 		if (nr < 0) {
@@ -838,7 +840,7 @@ static ssize_t do_loop_readv_writev(struct file *filp, struct iov_iter *iter,
 			break;
 		}
 		ret += nr;
-		if (nr != iter_iov_len(iter))
+		if (nr != len)
 			break;
 		iov_iter_advance(iter, nr);
 	}
