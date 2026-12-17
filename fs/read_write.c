@@ -431,40 +431,56 @@ SYSCALL_DEFINE5(llseek, unsigned int, fd, unsigned long, offset_high,
 #endif
 
 /**
- * rw_verify_area - check a read or write request
+ * rw_verify_area - check a read or write request and shorten it if needed
  * @read_write:	READ or WRITE
  * @file:	file the I/O is done on
  * @ppos:	file position of the I/O, or NULL for stream files
- * @count:	number of bytes requested
+ * @count:	number of bytes requested, may be shortened on return
  *
  * Check that the range starting at *@ppos of *@count bytes is valid for
- * @file, and that the caller is allowed to read or write it.  The count is
- * passed by pointer so that the range can be adjusted; callers must transfer
- * at most *@count bytes after a successful return.
+ * @file, and that the caller is allowed to read or write it.
  *
- * Return: 0 on success, or a negative error code.
+ * The maximum file offset is LLONG_MAX, or U64_MAX for files with
+ * FOP_UNSIGNED_OFFSET, whose positions are unsigned.  A range that starts
+ * at a valid position but would end past the maximum offset is not an
+ * error: *@count is shortened so that the range ends at the maximum offset,
+ * and the caller transfers only that many bytes and returns a short count,
+ * as it does when the count is limited to MAX_RW_COUNT.  A read that starts
+ * at the maximum offset is shortened to zero bytes and reports end of file.
+ * A write of a non-zero count that starts there cannot transfer anything
+ * and still fails.
+ *
+ * Without @ppos, for stream files, *@count is never shortened.
+ *
+ * Return: 0 on success.  -EINVAL if *@count is larger than SSIZE_MAX, if
+ * *@ppos is negative on a file without FOP_UNSIGNED_OFFSET, or for a write
+ * of a non-zero count starting at LLONG_MAX on such a file.  -EOVERFLOW for
+ * a write of a non-zero count starting at U64_MAX on a file with
+ * FOP_UNSIGNED_OFFSET.  Otherwise the error from the security or fsnotify
+ * permission checks.
  */
 int rw_verify_area(int read_write, struct file *file, const loff_t *ppos,
 		   size_t *count)
 {
 	int mask = read_write == READ ? MAY_READ : MAY_WRITE;
-	size_t len = *count;
 	int ret;
 
-	if (unlikely((ssize_t)len < 0))
+	if (unlikely((ssize_t)*count < 0))
 		return -EINVAL;
 
 	if (ppos) {
-		loff_t pos = *ppos;
+		u64 pos = *ppos, max = LLONG_MAX;
 
-		if (unlikely(pos < 0)) {
-			if (!unsigned_offsets(file))
-				return -EINVAL;
-			if (len >= -pos) /* both values are in 0..LLONG_MAX */
-				return -EOVERFLOW;
-		} else if (unlikely((loff_t)(pos + len) < 0)) {
-			if (!unsigned_offsets(file))
-				return -EINVAL;
+		if (unsigned_offsets(file))
+			max = U64_MAX;
+		else if (unlikely(*ppos < 0))
+			return -EINVAL;
+
+		/* pos <= max here, so max - pos cannot wrap */
+		if (unlikely(*count > max - pos)) {
+			if (read_write == WRITE && pos == max)
+				return unsigned_offsets(file) ? -EOVERFLOW : -EINVAL;
+			*count = max - pos;
 		}
 	}
 
@@ -472,7 +488,7 @@ int rw_verify_area(int read_write, struct file *file, const loff_t *ppos,
 	if (ret)
 		return ret;
 
-	return fsnotify_file_area_perm(file, mask, ppos, len);
+	return fsnotify_file_area_perm(file, mask, ppos, *count);
 }
 EXPORT_SYMBOL(rw_verify_area);
 

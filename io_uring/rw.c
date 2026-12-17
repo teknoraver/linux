@@ -897,6 +897,28 @@ static int io_rw_init_file(struct io_kiocb *req, fmode_t mode, int rw_type)
 	return 0;
 }
 
+/*
+ * rw_verify_iter() may shorten the iter so that the I/O ends at the maximum
+ * file offset.  The iter state saved when the buffer was imported is restored
+ * for short read retries and reissues, so save it again after shortening, or
+ * the retry would extend the I/O back to the requested length.
+ */
+static int io_rw_verify(struct io_kiocb *req, int rw, loff_t *ppos)
+{
+	struct io_async_rw *io = req->async_data;
+	size_t count = iov_iter_count(&io->iter);
+	int ret;
+
+	ret = rw_verify_iter(rw, req->file, ppos, &io->iter);
+	if (unlikely(ret))
+		return ret;
+	if (unlikely(iov_iter_count(&io->iter) != count)) {
+		iov_iter_save_state(&io->iter, &io->iter_state);
+		req->cqe.res = iov_iter_count(&io->iter);
+	}
+	return 0;
+}
+
 static int __io_read(struct io_kiocb *req, struct io_br_sel *sel,
 		     unsigned int issue_flags)
 {
@@ -933,7 +955,7 @@ static int __io_read(struct io_kiocb *req, struct io_br_sel *sel,
 
 	ppos = io_kiocb_update_pos(req);
 
-	ret = rw_verify_iter(READ, req->file, ppos, &io->iter);
+	ret = io_rw_verify(req, READ, ppos);
 	if (unlikely(ret))
 		return ret;
 
@@ -1153,7 +1175,7 @@ int io_write(struct io_kiocb *req, unsigned int issue_flags)
 
 	ppos = io_kiocb_update_pos(req);
 
-	ret = rw_verify_iter(WRITE, req->file, ppos, &io->iter);
+	ret = io_rw_verify(req, WRITE, ppos);
 	if (unlikely(ret))
 		return ret;
 

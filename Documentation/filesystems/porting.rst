@@ -1429,7 +1429,10 @@ mnt_idmap_put() as before, both accept a const pointer.
 
 rw_verify_area() takes the count by pointer, so that it can adjust the
 range: after a successful return, the caller must transfer at most the
-updated count.  Callers that describe the I/O with an iov_iter can use
-rw_verify_iter(), which truncates the iter to that count.  Callers that
-cannot transfer fewer bytes than requested can use rw_verify_area_exact(),
-which keeps the old signature and fails instead.
+updated count.  A range that starts at a valid position but would end
+past the maximum file offset is no longer rejected: the count is
+shortened so that the range ends there.  Callers that describe the I/O
+with an iov_iter can use rw_verify_iter(), which truncates the iter to
+that count.  Callers that cannot transfer fewer bytes than requested can
+use rw_verify_area_exact(), which keeps the old signature and fails such
+a range instead.
