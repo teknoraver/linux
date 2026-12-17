@@ -266,6 +266,7 @@ static int ovl_copy_up_file(struct ovl_fs *ofs, struct dentry *dentry,
 	loff_t cloned;
 	loff_t data_pos = -1;
 	loff_t hole_len;
+	size_t count;
 	bool skip_hole = false;
 	int error = 0;
 
@@ -284,9 +285,10 @@ static int ovl_copy_up_file(struct ovl_fs *ofs, struct dentry *dentry,
 		goto out_fput;
 
 	/* Couldn't clone, so now we try to copy the data */
-	error = rw_verify_area(READ, old_file, &old_pos, len);
+	count = len;
+	error = rw_verify_area(READ, old_file, &old_pos, &count);
 	if (!error)
-		error = rw_verify_area(WRITE, new_file, &new_pos, len);
+		error = rw_verify_area(WRITE, new_file, &new_pos, &count);
 	if (error)
 		goto out_fput;
 

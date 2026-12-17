@@ -558,8 +558,14 @@ static loff_t ovl_copyfile(struct file *file_in, loff_t pos_in,
 	 * verify read access with the source mounter creds.
 	 */
 	if (unlikely(inode_in->i_sb != inode_out->i_sb)) {
+		/*
+		 * Only the permission check matters here:
+		 * vfs_copy_file_range() clamps len itself.
+		 */
+		size_t count = len;
+
 		with_ovl_creds(inode_in->i_sb) {
-			ret = rw_verify_area(READ, realfile_in, &pos_in, len);
+			ret = rw_verify_area(READ, realfile_in, &pos_in, &count);
 			if (unlikely(ret))
 				goto out_unlock;
 		}

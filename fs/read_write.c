@@ -430,12 +430,28 @@ SYSCALL_DEFINE5(llseek, unsigned int, fd, unsigned long, offset_high,
 }
 #endif
 
-int rw_verify_area(int read_write, struct file *file, const loff_t *ppos, size_t count)
+/**
+ * rw_verify_area - check a read or write request
+ * @read_write:	READ or WRITE
+ * @file:	file the I/O is done on
+ * @ppos:	file position of the I/O, or NULL for stream files
+ * @count:	number of bytes requested
+ *
+ * Check that the range starting at *@ppos of *@count bytes is valid for
+ * @file, and that the caller is allowed to read or write it.  The count is
+ * passed by pointer so that the range can be adjusted; callers must transfer
+ * at most *@count bytes after a successful return.
+ *
+ * Return: 0 on success, or a negative error code.
+ */
+int rw_verify_area(int read_write, struct file *file, const loff_t *ppos,
+		   size_t *count)
 {
 	int mask = read_write == READ ? MAY_READ : MAY_WRITE;
+	size_t len = *count;
 	int ret;
 
-	if (unlikely((ssize_t) count < 0))
+	if (unlikely((ssize_t)len < 0))
 		return -EINVAL;
 
 	if (ppos) {
@@ -444,9 +460,9 @@ int rw_verify_area(int read_write, struct file *file, const loff_t *ppos, size_t
 		if (unlikely(pos < 0)) {
 			if (!unsigned_offsets(file))
 				return -EINVAL;
-			if (count >= -pos) /* both values are in 0..LLONG_MAX */
+			if (len >= -pos) /* both values are in 0..LLONG_MAX */
 				return -EOVERFLOW;
-		} else if (unlikely((loff_t) (pos + count) < 0)) {
+		} else if (unlikely((loff_t)(pos + len) < 0)) {
 			if (!unsigned_offsets(file))
 				return -EINVAL;
 		}
@@ -456,9 +472,60 @@ int rw_verify_area(int read_write, struct file *file, const loff_t *ppos, size_t
 	if (ret)
 		return ret;
 
-	return fsnotify_file_area_perm(file, mask, ppos, count);
+	return fsnotify_file_area_perm(file, mask, ppos, len);
 }
 EXPORT_SYMBOL(rw_verify_area);
+
+/**
+ * rw_verify_iter - rw_verify_area() for an I/O described by an iov_iter
+ * @read_write:	READ or WRITE
+ * @file:	file the I/O is done on
+ * @ppos:	file position of the I/O, or NULL for stream files
+ * @iter:	the data of the I/O
+ *
+ * Like rw_verify_area(), with the count taken from @iter, which is truncated
+ * to the count that rw_verify_area() allows.
+ *
+ * Return: as for rw_verify_area().
+ */
+int rw_verify_iter(int read_write, struct file *file, const loff_t *ppos,
+		   struct iov_iter *iter)
+{
+	size_t count = iov_iter_count(iter);
+	int ret;
+
+	ret = rw_verify_area(read_write, file, ppos, &count);
+	if (!ret)
+		iov_iter_truncate(iter, count);
+	return ret;
+}
+EXPORT_SYMBOL(rw_verify_iter);
+
+/**
+ * rw_verify_area_exact - rw_verify_area() for an I/O that cannot be shortened
+ * @read_write:	READ or WRITE
+ * @file:	file the I/O is done on
+ * @ppos:	file position of the I/O, or NULL for stream files
+ * @count:	number of bytes requested
+ *
+ * Like rw_verify_area(), for callers that must transfer exactly @count bytes
+ * or nothing: a range that rw_verify_area() would shorten fails instead.
+ *
+ * Return: as for rw_verify_area(), or -EINVAL if the range would be
+ * shortened.
+ */
+int rw_verify_area_exact(int read_write, struct file *file,
+			 const loff_t *ppos, size_t count)
+{
+	size_t len = count;
+	int ret;
+
+	ret = rw_verify_area(read_write, file, ppos, &len);
+	if (!ret && len != count)
+		ret = -EINVAL;
+	return ret;
+}
+EXPORT_SYMBOL(rw_verify_area_exact);
 
 static ssize_t new_sync_read(struct file *filp, char __user *buf, size_t len, loff_t *ppos)
 {
@@ -524,7 +591,7 @@ ssize_t kernel_read(struct file *file, void *buf, size_t count, loff_t *pos)
 {
 	ssize_t ret;
 
-	ret = rw_verify_area(READ, file, pos, count);
+	ret = rw_verify_area(READ, file, pos, &count);
 	if (ret)
 		return ret;
 	return __kernel_read(file, buf, count, pos);
@@ -542,7 +609,7 @@ ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
 	if (unlikely(!access_ok(buf, count)))
 		return -EFAULT;
 
-	ret = rw_verify_area(READ, file, pos, count);
+	ret = rw_verify_area(READ, file, pos, &count);
 	if (ret)
 		return ret;
 	if (count > MAX_RW_COUNT)
@@ -633,7 +700,7 @@ ssize_t kernel_write(struct file *file, const void *buf, size_t count,
 {
 	ssize_t ret;
 
-	ret = rw_verify_area(WRITE, file, pos, count);
+	ret = rw_verify_area(WRITE, file, pos, &count);
 	if (ret)
 		return ret;
 
@@ -655,7 +722,7 @@ ssize_t vfs_write(struct file *file, const char __user *buf, size_t count, loff_
 	if (unlikely(!access_ok(buf, count)))
 		return -EFAULT;
 
-	ret = rw_verify_area(WRITE, file, pos, count);
+	ret = rw_verify_area(WRITE, file, pos, &count);
 	if (ret)
 		return ret;
 	if (count > MAX_RW_COUNT)
@@ -864,7 +931,7 @@ ssize_t vfs_iocb_iter_read(struct file *file, struct kiocb *iocb,
 	tot_len = iov_iter_count(iter);
 	if (!tot_len)
 		goto out;
-	ret = rw_verify_area(READ, file, &iocb->ki_pos, tot_len);
+	ret = rw_verify_iter(READ, file, &iocb->ki_pos, iter);
 	if (ret < 0)
 		return ret;
 
@@ -892,7 +959,7 @@ ssize_t vfs_iter_read(struct file *file, struct iov_iter *iter, loff_t *ppos,
 	tot_len = iov_iter_count(iter);
 	if (!tot_len)
 		goto out;
-	ret = rw_verify_area(READ, file, ppos, tot_len);
+	ret = rw_verify_iter(READ, file, ppos, iter);
 	if (ret < 0)
 		return ret;
 
@@ -924,7 +991,7 @@ ssize_t vfs_iocb_iter_write(struct file *file, struct kiocb *iocb,
 	tot_len = iov_iter_count(iter);
 	if (!tot_len)
 		return 0;
-	ret = rw_verify_area(WRITE, file, &iocb->ki_pos, tot_len);
+	ret = rw_verify_iter(WRITE, file, &iocb->ki_pos, iter);
 	if (ret < 0)
 		return ret;
 
@@ -956,7 +1023,7 @@ ssize_t vfs_iter_write(struct file *file, struct iov_iter *iter, loff_t *ppos,
 	if (!tot_len)
 		return 0;
 
-	ret = rw_verify_area(WRITE, file, ppos, tot_len);
+	ret = rw_verify_iter(WRITE, file, ppos, iter);
 	if (ret < 0)
 		return ret;
 
@@ -993,7 +1060,7 @@ static ssize_t vfs_readv(struct file *file, const struct iovec __user *vec,
 	if (!tot_len)
 		goto out;
 
-	ret = rw_verify_area(READ, file, pos, tot_len);
+	ret = rw_verify_iter(READ, file, pos, &iter);
 	if (ret < 0)
 		goto out;
 
@@ -1031,7 +1098,7 @@ static ssize_t vfs_writev(struct file *file, const struct iovec __user *vec,
 	if (!tot_len)
 		goto out;
 
-	ret = rw_verify_area(WRITE, file, pos, tot_len);
+	ret = rw_verify_iter(WRITE, file, pos, &iter);
 	if (ret < 0)
 		goto out;
 
@@ -1307,7 +1374,7 @@ static ssize_t do_sendfile(int out_fd, int in_fd, loff_t *ppos,
 		if (!(fd_file(in)->f_mode & FMODE_PREAD))
 			return -ESPIPE;
 	}
-	retval = rw_verify_area(READ, fd_file(in), &pos, count);
+	retval = rw_verify_area(READ, fd_file(in), &pos, &count);
 	if (retval < 0)
 		return retval;
 	if (count > MAX_RW_COUNT)
@@ -1347,7 +1414,7 @@ static ssize_t do_sendfile(int out_fd, int in_fd, loff_t *ppos,
 #endif
 	opipe = get_pipe_info(fd_file(out), true);
 	if (!opipe) {
-		retval = rw_verify_area(WRITE, fd_file(out), &out_pos, count);
+		retval = rw_verify_area(WRITE, fd_file(out), &out_pos, &count);
 		if (retval < 0)
 			return retval;
 		retval = do_splice_direct(fd_file(in), &pos, fd_file(out), &out_pos,
@@ -1550,11 +1617,11 @@ ssize_t vfs_copy_file_range(struct file *file_in, loff_t pos_in,
 	if (unlikely(ret))
 		return ret;
 
-	ret = rw_verify_area(READ, file_in, &pos_in, len);
+	ret = rw_verify_area(READ, file_in, &pos_in, &len);
 	if (unlikely(ret))
 		return ret;
 
-	ret = rw_verify_area(WRITE, file_out, &pos_out, len);
+	ret = rw_verify_area(WRITE, file_out, &pos_out, &len);
 	if (unlikely(ret))
 		return ret;
 

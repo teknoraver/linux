@@ -1308,7 +1308,7 @@ static int ntfs_stream_ioctl_access(struct file *filp,
 	if (op == NTFS_STREAM_IOCTL_READ) {
 		if (!(filp->f_mode & FMODE_READ))
 			return -EBADF;
-		return rw_verify_area(READ, filp, &pos, len);
+		return rw_verify_area_exact(READ, filp, &pos, len);
 	}
 
 	if (!(filp->f_mode & FMODE_WRITE) && !is_dir)
@@ -1323,7 +1323,7 @@ static int ntfs_stream_ioctl_access(struct file *filp,
 		return -EPERM;
 	if (op == NTFS_STREAM_IOCTL_REMOVE)
 		return 0;
-	return rw_verify_area(WRITE, filp, &pos, len);
+	return rw_verify_area_exact(WRITE, filp, &pos, len);
 }
 
 /*

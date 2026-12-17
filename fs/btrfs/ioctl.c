@@ -4434,7 +4434,7 @@ static int btrfs_ioctl_encoded_read(struct file *file, void __user *argp,
 		goto out_iov;
 	}
 	pos = args.offset;
-	ret = rw_verify_area(READ, file, &pos, args.len);
+	ret = rw_verify_area_exact(READ, file, &pos, args.len);
 	if (ret < 0)
 		goto out_iov;
 
@@ -4558,7 +4558,7 @@ static int btrfs_ioctl_encoded_write(struct file *file, void __user *argp, bool 
 		goto out_iov;
 	}
 	pos = args.offset;
-	ret = rw_verify_area(WRITE, file, &pos, args.len);
+	ret = rw_verify_area_exact(WRITE, file, &pos, args.len);
 	if (ret < 0)
 		goto out_iov;
 
@@ -4843,7 +4843,7 @@ static int btrfs_uring_encoded_read(struct io_uring_cmd *cmd, unsigned int issue
 	}
 
 	pos = data->args.offset;
-	ret = rw_verify_area(READ, file, &pos, data->args.len);
+	ret = rw_verify_area_exact(READ, file, &pos, data->args.len);
 	if (ret < 0)
 		goto out_free;
 
@@ -4999,7 +4999,7 @@ static int btrfs_uring_encoded_write(struct io_uring_cmd *cmd, unsigned int issu
 	}
 
 	pos = data->args.offset;
-	ret = rw_verify_area(WRITE, file, &pos, data->args.len);
+	ret = rw_verify_area_exact(WRITE, file, &pos, data->args.len);
 	if (ret < 0)
 		goto out_iov;
 

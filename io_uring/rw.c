@@ -933,7 +933,7 @@ static int __io_read(struct io_kiocb *req, struct io_br_sel *sel,
 
 	ppos = io_kiocb_update_pos(req);
 
-	ret = rw_verify_area(READ, req->file, ppos, req->cqe.res);
+	ret = rw_verify_iter(READ, req->file, ppos, &io->iter);
 	if (unlikely(ret))
 		return ret;
 
@@ -1153,7 +1153,7 @@ int io_write(struct io_kiocb *req, unsigned int issue_flags)
 
 	ppos = io_kiocb_update_pos(req);
 
-	ret = rw_verify_area(WRITE, req->file, ppos, req->cqe.res);
+	ret = rw_verify_iter(WRITE, req->file, ppos, &io->iter);
 	if (unlikely(ret))
 		return ret;
 
